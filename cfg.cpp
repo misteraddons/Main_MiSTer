@@ -458,7 +458,7 @@ static void ini_parse_var(char* buf)
 	}
 }
 
-static bool ini_parse_file(const char *name, const char *vmode)
+static void ini_parse_file(const char *name, const char *vmode)
 {
 	static char line[INI_LINE_SIZE];
 	int section = 0;
@@ -481,7 +481,7 @@ static bool ini_parse_file(const char *name, const char *vmode)
 	memset(line, 0, sizeof(line));
 	memset(&ini_file, 0, sizeof(ini_file));
 
-	if (!FileOpen(&ini_file, name)) return false;
+	if (!FileOpen(&ini_file, name)) return;
 
 	ini_parser_debugf("Opened file %s with size %llu bytes.", name, ini_file.size);
 
@@ -522,7 +522,6 @@ static bool ini_parse_file(const char *name, const char *vmode)
 	}
 
 	FileClose(&ini_file);
-	return true;
 }
 
 static void ini_parse(int alt, const char *vmode)
@@ -641,15 +640,15 @@ void cfg_parse()
 		ini_parse(altcfg(), video_get_core_mode_name(0));
 	}
 
-	if (cfg.system_profile)
+	if (cfg.system_profile && FileExists("system_profile.txt", 0))
 	{
 		cfg.system_vid = 0;
 		cfg.system_pid = 0;
 		parsing_system_profile = true;
 		profile_identity_only = true;
-		bool profile_found = ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
+		ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
 		profile_identity_only = false;
-		if (profile_found && system_profile_hardware_present(cfg.system_vid, cfg.system_pid))
+		if (system_profile_hardware_present(cfg.system_vid, cfg.system_pid))
 		{
 			printf("System profile: applying for %04X:%04X\n", cfg.system_vid, cfg.system_pid);
 			ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
