@@ -14,6 +14,7 @@
 #include "user_io.h"
 #include "video.h"
 #include "support/arcade/mra_loader.h"
+#include "system_profile.h"
 
 cfg_t cfg;
 static FILE *orig_stdout = NULL;
@@ -104,6 +105,9 @@ static const ini_var_t ini_vars[] =
 	{ "SHMASK_MODE_DEFAULT", (void*)(&(cfg.shmask_mode_default)), UINT8, 0, 255 },
 	{ "PRESET_DEFAULT", (void*)(&(cfg.preset_default)), STRING, 0, sizeof(cfg.preset_default) - 1 },
 	{ "LOG_FILE_ENTRY", (void*)(&(cfg.log_file_entry)), UINT8, 0, 1 },
+	{ "SYSTEM_PROFILE", (void*)(&(cfg.system_profile)), UINT8, 0, 1 },
+	{ "SYSTEM_VID", (void*)(&(cfg.system_vid)), HEX16, 0, 0xFFFF },
+	{ "SYSTEM_PID", (void*)(&(cfg.system_pid)), HEX16, 0, 0xFFFF },
 	{ "BT_AUTO_DISCONNECT", (void*)(&(cfg.bt_auto_disconnect)), UINT32, 0, 180 },
 	{ "BT_RESET_BEFORE_PAIR", (void*)(&(cfg.bt_reset_before_pair)), UINT8, 0, 1 },
 	{ "WAITMOUNT", (void*)(&(cfg.waitmount)), STRING, 0, sizeof(cfg.waitmount) - 1 },
@@ -178,6 +182,8 @@ fileTYPE ini_file;
 
 static bool has_video_sections = false;
 static bool using_video_section = false;
+static bool parsing_system_profile = false;
+static bool profile_identity_only = false;
 
 int ini_pt = 0;
 static char ini_getch()
@@ -236,6 +242,8 @@ static int ini_get_section(char* buf, const char *vmode)
 		i++;
 		if (i >= INI_LINE_SIZE) return 0;
 	}
+
+	if (parsing_system_profile) return !strcasecmp(buf, "MiSTer");
 
 	if (!strcasecmp(buf, "MiSTer") ||
 		(is_arcade() && !strcasecmp(buf, "arcade")) ||
@@ -370,10 +378,13 @@ static void ini_parse_var(char* buf)
 
 	if (var_id == -1)
 	{
+		if (profile_identity_only) return;
 		cfg_error("%s: unknown option", buf);
 	}
 	else // get data
 	{
+		if (profile_identity_only && strcasecmp(buf, "SYSTEM_VID") &&
+			strcasecmp(buf, "SYSTEM_PID")) return;
 		i++;
 		while (buf[i] == '=' || CHAR_IS_SPACE(buf[i])) i++;
 		ini_parser_debugf("Got VAR '%s' with VALUE %s", buf, buf+i);
@@ -447,7 +458,7 @@ static void ini_parse_var(char* buf)
 	}
 }
 
-static void ini_parse(int alt, const char *vmode)
+static bool ini_parse_file(const char *name, const char *vmode)
 {
 	static char line[INI_LINE_SIZE];
 	int section = 0;
@@ -470,8 +481,7 @@ static void ini_parse(int alt, const char *vmode)
 	memset(line, 0, sizeof(line));
 	memset(&ini_file, 0, sizeof(ini_file));
 
-	const char *name = cfg_get_name(alt);
-	if (!FileOpen(&ini_file, name))	return;
+	if (!FileOpen(&ini_file, name)) return false;
 
 	ini_parser_debugf("Opened file %s with size %llu bytes.", name, ini_file.size);
 
@@ -512,6 +522,12 @@ static void ini_parse(int alt, const char *vmode)
 	}
 
 	FileClose(&ini_file);
+	return true;
+}
+
+static void ini_parse(int alt, const char *vmode)
+{
+	ini_parse_file(cfg_get_name(alt), vmode);
 }
 
 static constexpr int CFG_ERRORS_MAX = 4;
@@ -598,6 +614,7 @@ void cfg_parse()
 	cfg.controller_info = 6;
 	cfg.browse_expand = 1;
 	cfg.logo = 1;
+	cfg.system_profile = 1;
 	cfg.rumble = 1;
 	cfg.wheel_force = 50;
 	cfg.dvi_mode = 2;
@@ -622,6 +639,22 @@ void cfg_parse()
 	{
 		// second pass to look for section without vrefresh
 		ini_parse(altcfg(), video_get_core_mode_name(0));
+	}
+
+	if (cfg.system_profile)
+	{
+		cfg.system_vid = 0;
+		cfg.system_pid = 0;
+		parsing_system_profile = true;
+		profile_identity_only = true;
+		bool profile_found = ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
+		profile_identity_only = false;
+		if (profile_found && system_profile_hardware_present(cfg.system_vid, cfg.system_pid))
+		{
+			printf("System profile: applying for %04X:%04X\n", cfg.system_vid, cfg.system_pid);
+			ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
+		}
+		parsing_system_profile = false;
 	}
 
 	if (strlen(cfg.vga_mode))
