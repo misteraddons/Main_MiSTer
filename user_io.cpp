@@ -471,6 +471,64 @@ static char defmra[1024] = {};
 static int boot0_loaded = 0;
 static int boot0_mounted = 0;
 
+#define SDDR_SIZE (16 * UIO_BUFFER_SIZE)
+static uint32_t sddr_base = 0;
+static uint32_t sddr_slots = 0;
+static char sddr_opt[8] = {};
+static uint8_t *sddr_mem = 0;
+
+static void sddr_parse(char *p)
+{
+	char *end;
+	uint32_t base = strtoul(p, &end, 16);
+	uint32_t slots = 0xFFFF;
+	int valid = (end != p) && !(base & 7) && base >= 0x20000000 && base <= (0x40000000 - SDDR_SIZE);
+
+	sddr_opt[0] = 0;
+	if (valid && *end == ':')
+	{
+		p = end + 1;
+		uint32_t bit = strtoul(p, &end, 10);
+		if (end == p || bit > 127) valid = 0;
+		else sprintf(sddr_opt, "[%u]", bit);
+	}
+
+	if (valid && *end == ':')
+	{
+		p = end + 1;
+		slots = strtoul(p, &end, 16);
+		if (end == p || !slots || slots > 0xFFFF) valid = 0;
+	}
+
+	if (*end && *end != ',') valid = 0;
+
+	if (valid)
+	{
+		sddr_base = base;
+		sddr_slots = slots;
+		printf("Got SDDR parameters: base=0x%X, bit=%s, slots=0x%X\n", base, sddr_opt[0] ? sddr_opt : "none", slots);
+	}
+	else
+	{
+		sddr_opt[0] = 0;
+		printf("Invalid SDDR parameters!\n");
+	}
+}
+
+static int sddr_use(int disk)
+{
+	if (!sddr_base || !(sddr_slots & (1 << disk))) return 0;
+	if (sddr_opt[0] && user_io_status_get(sddr_opt)) return 0;
+
+	if (!sddr_mem)
+	{
+		sddr_mem = (uint8_t*)shmem_map(fpga_mem(sddr_base), SDDR_SIZE);
+		if (!sddr_mem) sddr_base = 0;
+	}
+
+	return sddr_mem != 0;
+}
+
 static void parse_config()
 {
 	static char str[1024];
@@ -485,6 +543,11 @@ static void parse_config()
 
 	joy_force = 0;
 	joy_bcount = 0;
+
+	if (sddr_mem) shmem_unmap(sddr_mem, SDDR_SIZE);
+	sddr_mem = 0;
+	sddr_base = 0;
+	sddr_opt[0] = 0;
 
 	do {
 		p = user_io_get_confstr(i);
@@ -524,6 +587,8 @@ static void parse_config()
 						printf("Invalid base!\n");
 					}
 				}
+
+				if (!strncasecmp(p, "SDDR", 4)) sddr_parse(p + 4);
 
 				if (!strncasecmp(p, "UART", 4))
 				{
@@ -3442,10 +3507,17 @@ void user_io_poll()
 					done = 1;
 				}
 
+				int ddr = sddr_use(disk);
+				if (ddr)
+				{
+					memcpy(sddr_mem + disk * UIO_BUFFER_SIZE, buffer[disk] + offset, sz);
+					__sync_synchronize();
+				}
+
 				// data is now stored in buffer. send it to fpga
 				EnableIO();
 				spi_w(UIO_SECTOR_RD | ack);
-				spi_block_write(buffer[disk] + offset, fio_size, sz);
+				if (!ddr) spi_block_write(buffer[disk] + offset, fio_size, sz);
 				DisableIO();
 
 				if (sd_image[disk].type == 2)
