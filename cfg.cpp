@@ -184,6 +184,7 @@ static bool has_video_sections = false;
 static bool using_video_section = false;
 static bool parsing_system_profile = false;
 static bool profile_identity_only = false;
+static bool system_profile_mister_active = false;
 
 int ini_pt = 0;
 static char ini_getch()
@@ -243,7 +244,18 @@ static int ini_get_section(char* buf, const char *vmode)
 		if (i >= INI_LINE_SIZE) return 0;
 	}
 
-	if (parsing_system_profile) return !strcasecmp(buf, "MiSTer");
+	if (parsing_system_profile)
+	{
+		if (profile_identity_only) return !strcasecmp(buf, "MiSTer");
+		if (!strcasecmp(buf, "MiSTer")) return system_profile_mister_active ? 1 : 0;
+		uint16_t vid = 0, pid = 0;
+		if (system_profile_section_matches(buf, &vid, &pid))
+		{
+			printf("System profile: applying [%04X:%04X]\n", vid, pid);
+			return 1;
+		}
+		return 0;
+	}
 
 	if (!strcasecmp(buf, "MiSTer") ||
 		(is_arcade() && !strcasecmp(buf, "arcade")) ||
@@ -648,11 +660,13 @@ void cfg_parse()
 		profile_identity_only = true;
 		ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
 		profile_identity_only = false;
-		if (system_profile_hardware_present(cfg.system_vid, cfg.system_pid))
+		system_profile_mister_active = system_profile_hardware_present(cfg.system_vid, cfg.system_pid);
+		if (system_profile_mister_active)
 		{
-			printf("System profile: applying for %04X:%04X\n", cfg.system_vid, cfg.system_pid);
-			ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
+			printf("System profile: applying [MiSTer] for %04X:%04X\n", cfg.system_vid, cfg.system_pid);
 		}
+		ini_parse_file("system_profile.txt", video_get_core_mode_name(1));
+		system_profile_mister_active = false;
 		parsing_system_profile = false;
 	}
 
