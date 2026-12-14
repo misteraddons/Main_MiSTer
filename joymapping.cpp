@@ -389,7 +389,9 @@ typedef struct
 	int dev;
 	int pos;
 	int moved_score;
-	uint8_t has_axis[TRIGGER_CAPTURE_AXIS_COUNT];
+	uint32_t pending_map;
+	uint16_t pending_key;
+	int axis_fd[TRIGGER_CAPTURE_AXIS_COUNT];
 	input_absinfo absinfo[TRIGGER_CAPTURE_AXIS_COUNT];
 } triggerCaptureState;
 
@@ -513,6 +515,66 @@ static uint8_t tmp_axis_stage_seen = 0;
 static uint16_t mapping_last_axis = 0;
 int mapping_key_mapped = 0;
 static triggerCaptureState mapping_trigger_capture = {};
+enum class AxisRest : uint8_t { Unknown, Minimum, Center, Maximum };
+
+static struct
+{
+	bool valid;
+	int pos;
+	int fd;
+	int primary;
+	uint8_t source[TRIGGER_CAPTURE_AXIS_COUNT];
+	AxisRest rest[TRIGGER_CAPTURE_AXIS_COUNT];
+} mapping_axis_capture[NUMDEV];
+
+static int mapping_device_node(int dev)
+{
+	return mapping_node == dev || input[mapping_node].bind == dev ? mapping_node : dev;
+}
+
+static bool mapping_gamepad()
+{
+	return mapping && mapping_type == 1 && (!is_menu() || (!menu_mouse_map && !mapping_menu_only));
+}
+
+MappingAxis get_mapping_axis(int dev, uint16_t axis)
+{
+	const auto &device = input[dev];
+	if (!mapping_gamepad() || (mapping_dev >= 0 && mapping_dev != dev) ||
+		mapping_button < 0 || mapping_button >= mapping_count || axis > ABS_MAX)
+		return { device.mmap, false };
+
+	const auto &capture = mapping_axis_capture[dev];
+	const bool valid = capture.valid && capture.pos == mapping_button && capture.fd == pool[dev].fd;
+	const AxisRest rest = valid ? capture.rest[axis] : AxisRest::Unknown;
+	const bool remapping = is_menu() && mapping_dev == dev;
+	if (remapping && rest == AxisRest::Maximum)
+	{
+		for (int n = SYS_AXIS_L2; n <= SYS_AXIS_R2; n++)
+		{
+			const uint32_t map = device.mmap[n];
+			if ((map & MAP_FLAG_TRIGGER) && (map & MAP_FLAG_NEGATIVE) &&
+				!(map & MAP_FLAG_CENTERED) && map_axis_code(map) == axis)
+				return { device.mmap, false };
+		}
+	}
+
+	return { remapping ? device.map : device.mmap, rest == AxisRest::Center };
+}
+
+static void refresh_initial_axis_rest(int dev, uint16_t key)
+{
+	if (key >= KEY_EMU || key == BTN_TL2 || key == BTN_TR2 || input[dev].quirk == QUIRK_WHEEL) return;
+
+	auto &capture = mapping_axis_capture[dev];
+	for (int axis = 0; axis <= ABS_MAX; axis++)
+	{
+		if (capture.rest[axis] == AxisRest::Center || axis == ABS_GAS || axis == ABS_BRAKE) continue;
+		if (map_entry_uses_axis(input[dev].mmap[SYS_AXIS_L2], axis) ||
+			map_entry_uses_axis(input[dev].mmap[SYS_AXIS_R2], axis)) continue;
+		capture.rest[axis] = AxisRest::Unknown;
+	}
+}
 
 static void claim_mapping_device(int dev)
 {
@@ -545,11 +607,7 @@ static int is_menu_trigger_map_pos(int pos)
 void clear_mapping_trigger_capture()
 {
 	memset(&mapping_trigger_capture, 0, sizeof(mapping_trigger_capture));
-}
-
-static int mapping_node_fd()
-{
-	return pool[(mapping_node == mapping_dev || input[mapping_node].bind == mapping_dev) ? mapping_node : mapping_dev].fd;
+	memset(mapping_axis_capture, 0, sizeof(mapping_axis_capture));
 }
 
 static int mapping_has_key(uint32_t code)
@@ -565,42 +623,96 @@ static int mapping_has_key(uint32_t code)
 	return 0;
 }
 
-void prepare_mapping_trigger_capture()
+static bool capture_mapping_node(int dev, int node, bool trigger, bool *seen)
 {
-	if (!is_menu() || !mapping || !is_menu_trigger_map_pos(mapping_button) || mapping_dev < 0)
-	{
-		if (mapping_trigger_capture.valid) clear_mapping_trigger_capture();
-		return;
-	}
-
-	if (mapping_trigger_capture.valid &&
-		mapping_trigger_capture.dev == mapping_dev &&
-		mapping_trigger_capture.pos == mapping_button)
-		return;
-
-	clear_mapping_trigger_capture();
-	mapping_trigger_capture.dev = mapping_dev;
-	mapping_trigger_capture.pos = mapping_button;
-
-	unsigned char absbits[(ABS_MAX + 7) / 8] = {};
-	const int fd = mapping_node_fd();
-	if (fd < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) < 0)
-		return;
+	const int fd = pool[node].fd;
+	unsigned char absbits[(TRIGGER_CAPTURE_AXIS_COUNT + 7) / 8] = {};
+	if (fd < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) < 0) return false;
 
 	for (int axis = 0; axis <= ABS_MAX; axis++)
 	{
-		if (!test_bit(axis, absbits))
-			continue;
-
+		if (seen[axis] || !test_bit(axis, absbits)) continue;
 		input_absinfo info = {};
-		if (ioctl(fd, EVIOCGABS(axis), &info) < 0)
-			continue;
+		if (ioctl(fd, EVIOCGABS(axis), &info) < 0) continue;
+		seen[axis] = true;
 
-		mapping_trigger_capture.has_axis[axis] = 1;
-		mapping_trigger_capture.absinfo[axis] = info;
+		const int64_t range = (int64_t)info.maximum - info.minimum;
+		const int64_t center = info.minimum + range / 2;
+		const int64_t tolerance = range / 8;
+		auto &capture = mapping_axis_capture[dev];
+		auto &rest = capture.rest[axis];
+		if (capture.source[axis] != node) rest = AxisRest::Unknown;
+		capture.source[axis] = node;
+		if (range > 2 && rest == AxisRest::Unknown)
+		{
+			if (llabs(info.value - center) <= tolerance) rest = AxisRest::Center;
+			else if (info.value <= info.minimum + tolerance) rest = AxisRest::Minimum;
+			else if (info.value >= info.maximum - tolerance) rest = AxisRest::Maximum;
+		}
+
+		if (rest == AxisRest::Center)
+		{
+			if (llabs(info.value - center) <= tolerance) input[dev].axis_edge[axis] = 0;
+			else info.value = center;
+		}
+
+		if (trigger)
+		{
+			mapping_trigger_capture.axis_fd[axis] = fd;
+			mapping_trigger_capture.absinfo[axis] = info;
+		}
+	}
+	return true;
+}
+
+static void capture_mapping_axes(int dev, bool trigger)
+{
+	const int primary = mapping_dev == dev ? mapping_device_node(dev) : dev;
+	const int fd = pool[dev].fd;
+	auto &capture = mapping_axis_capture[dev];
+	if (capture.valid && capture.fd == fd && capture.primary == primary && capture.pos == mapping_button &&
+		(!trigger || (mapping_trigger_capture.valid && mapping_trigger_capture.dev == dev &&
+			mapping_trigger_capture.pos == mapping_button))) return;
+
+	if (capture.fd != fd) capture = {};
+	if (trigger)
+	{
+		mapping_trigger_capture = {};
+		memset(mapping_trigger_capture.axis_fd, -1, sizeof(mapping_trigger_capture.axis_fd));
+		mapping_trigger_capture.dev = dev;
+		mapping_trigger_capture.pos = mapping_button;
 	}
 
-	mapping_trigger_capture.valid = 1;
+	bool seen[TRIGGER_CAPTURE_AXIS_COUNT] = {};
+	capture.valid = capture_mapping_node(dev, primary, trigger, seen);
+	for (int node = 0; node < NUMDEV; node++)
+	{
+		if (node == primary || (node != dev && input[node].bind != dev) || pool[node].fd < 0) continue;
+		if (capture_mapping_node(dev, node, trigger, seen)) capture.valid = true;
+	}
+
+	capture.pos = mapping_button;
+	capture.fd = fd;
+	capture.primary = primary;
+	if (trigger) mapping_trigger_capture.valid = capture.valid;
+}
+
+void prepare_mapping_trigger_capture()
+{
+	if (!mapping_gamepad() || mapping_button < 0 || mapping_button >= mapping_count) return;
+
+	if (mapping_dev >= 0)
+	{
+		capture_mapping_axes(mapping_dev, is_menu() && is_menu_trigger_map_pos(mapping_button));
+		return;
+	}
+
+	for (int node = 0; node < NUMDEV; node++)
+	{
+		if (pool[node].fd < 0) continue;
+		const int dev = input[node].bind >= 0 ? input[node].bind : node;
+		capture_mapping_axes(dev, false);
+	}
 }
 
 int map_entry_uses_axis(uint32_t map, uint16_t axis)
@@ -646,7 +758,7 @@ static int trigger_axis_has_valid_baseline(int dev, uint16_t axis)
 		mapping_trigger_capture.dev != dev ||
 		mapping_trigger_capture.pos != mapping_button ||
 		axis > ABS_MAX ||
-		!mapping_trigger_capture.has_axis[axis])
+		mapping_trigger_capture.axis_fd[axis] < 0)
 		return 0;
 
 	const input_absinfo *base = &mapping_trigger_capture.absinfo[axis];
@@ -672,7 +784,7 @@ static uint32_t build_trigger_axis_map_for_axis(int dev, uint16_t axis, const in
 	if (mapping_trigger_capture.valid &&
 		mapping_trigger_capture.dev == dev &&
 		mapping_trigger_capture.pos == mapping_button &&
-		mapping_trigger_capture.has_axis[axis])
+		mapping_trigger_capture.axis_fd[axis] >= 0)
 	{
 		const input_absinfo *base_info = &mapping_trigger_capture.absinfo[axis];
 		const int64_t range = (int64_t)base_info->maximum - base_info->minimum;
@@ -710,7 +822,7 @@ static uint32_t build_trigger_axis_map(int dev, uint16_t keycode, const input_ab
 
 static int trigger_axis_moved_score(uint16_t axis, const input_absinfo *absinfo)
 {
-	if (axis > ABS_MAX || !mapping_trigger_capture.has_axis[axis])
+	if (axis > ABS_MAX || mapping_trigger_capture.axis_fd[axis] < 0)
 		return 0;
 
 	const input_absinfo *base_info = &mapping_trigger_capture.absinfo[axis];
@@ -741,20 +853,18 @@ static uint32_t detect_moved_trigger_axis_map(int dev)
 {
 	if (!mapping_trigger_capture.valid ||
 		mapping_trigger_capture.dev != dev ||
-		mapping_trigger_capture.pos != mapping_button ||
-		mapping_node_fd() < 0)
+		mapping_trigger_capture.pos != mapping_button)
 		return 0;
 
 	uint32_t best_map = 0;
-	mapping_trigger_capture.moved_score = 0;
 
 	for (uint16_t axis = 0; axis <= ABS_MAX; axis++)
 	{
-		if (!mapping_trigger_capture.has_axis[axis])
+		if (mapping_trigger_capture.axis_fd[axis] < 0)
 			continue;
 
 		input_absinfo absinfo = {};
-		if (ioctl(mapping_node_fd(), EVIOCGABS(axis), &absinfo) < 0)
+		if (ioctl(mapping_trigger_capture.axis_fd[axis], EVIOCGABS(axis), &absinfo) < 0)
 			continue;
 
 		const uint32_t map = further_moved_trigger_axis_map(dev, axis, &absinfo);
@@ -775,18 +885,17 @@ static uint32_t detect_standard_trigger_axis_map(int dev, uint16_t keycode)
 
 	if (!mapping_trigger_capture.valid ||
 		mapping_trigger_capture.dev != dev ||
-		mapping_trigger_capture.pos != mapping_button ||
-		mapping_node_fd() < 0)
+		mapping_trigger_capture.pos != mapping_button)
 		return 0;
 
 	for (int i = 0; i < 2; i++)
 	{
 		const uint16_t axis = axes[i];
-		if (!mapping_trigger_capture.has_axis[axis])
+		if (mapping_trigger_capture.axis_fd[axis] < 0)
 			continue;
 
 		input_absinfo absinfo = {};
-		if (ioctl(mapping_node_fd(), EVIOCGABS(axis), &absinfo) < 0)
+		if (ioctl(mapping_trigger_capture.axis_fd[axis], EVIOCGABS(axis), &absinfo) < 0)
 			continue;
 
 		const input_absinfo *base_info = &mapping_trigger_capture.absinfo[axis];
@@ -814,32 +923,49 @@ static void apply_menu_analog_trigger_map(int dev, uint32_t trigger_map)
 
 	const int idx = SYS_AXIS_L2 + (mapping_button - SYS_MAP_BTN_L2);
 	input[dev].map[idx] = trigger_map;
-	input[dev].mmap[idx] = trigger_map;
 }
 
 static void update_menu_analog_trigger_axis(int dev, uint16_t axis, const input_absinfo *absinfo)
 {
-	if (!is_menu_trigger_map_pos(mapping_button) ||
-		mapping_dev != dev ||
-		!mapping_key_mapped ||
-		mapping_key_mapped >= KEY_EMU)
-		return;
+	if (!is_menu() || mapping_dev != dev || !is_menu_trigger_map_pos(mapping_button)) return;
 
-	apply_menu_analog_trigger_map(dev, further_moved_trigger_axis_map(dev, axis, absinfo));
+	const int key = mapping_hold_key ? mapping_hold_key : mapping_key_mapped;
+	if (!key || (key >= KEY_EMU && !map_entry_uses_axis(key, axis))) return;
+
+	const uint32_t map = further_moved_trigger_axis_map(dev, axis, absinfo);
+	if (!map) return;
+	if (key >= KEY_EMU && bool(map & MAP_FLAG_NEGATIVE) != !(key & 1)) return;
+
+	if (mapping_hold_key)
+		mapping_trigger_capture.pending_map = map;
+	else
+		apply_menu_analog_trigger_map(dev, map);
 }
 
 static void map_menu_analog_trigger(int dev, uint16_t keycode, const input_absinfo *absinfo)
 {
-	if (!is_menu_trigger_map_pos(mapping_button))
-		return;
+	if (!is_menu_trigger_map_pos(mapping_button)) return;
 
+	if (!mapping_hold_key && mapping_trigger_capture.pending_key == keycode)
+	{
+		apply_menu_analog_trigger_map(dev, mapping_trigger_capture.pending_map);
+		return;
+	}
+
+	mapping_trigger_capture.moved_score = 0;
 	uint32_t trigger_map = build_trigger_axis_map(dev, keycode, absinfo);
 	if (!trigger_map && keycode < KEY_EMU)
 		trigger_map = detect_moved_trigger_axis_map(dev);
 	if (!trigger_map && keycode < KEY_EMU)
 		trigger_map = detect_standard_trigger_axis_map(dev, keycode);
 
-	apply_menu_analog_trigger_map(dev, trigger_map);
+	if (mapping_hold_key)
+	{
+		mapping_trigger_capture.pending_map = trigger_map;
+		mapping_trigger_capture.pending_key = keycode;
+	}
+	else
+		apply_menu_analog_trigger_map(dev, trigger_map);
 }
 
 static int get_tmp_axis_stage_index(int pos)
@@ -1680,11 +1806,13 @@ int get_map_trigger_level()
 		return -1;
 
 	const uint32_t map = input[mapping_dev].map[SYS_AXIS_L2 + (mapping_button - SYS_MAP_BTN_L2)];
-	if (!(map & MAP_FLAG_TRIGGER) || mapping_node_fd() < 0)
+	const uint16_t axis = map_axis_code(map);
+	if (!(map & MAP_FLAG_TRIGGER) || axis > ABS_MAX || !mapping_trigger_capture.valid ||
+		mapping_trigger_capture.axis_fd[axis] < 0)
 		return -1;
 
 	input_absinfo absinfo = {};
-	if (ioctl(mapping_node_fd(), EVIOCGABS(map_axis_code(map)), &absinfo) < 0)
+	if (ioctl(mapping_trigger_capture.axis_fd[axis], EVIOCGABS(axis), &absinfo) < 0)
 		return -1;
 
 	return normalize_analog_trigger(map, absinfo.value, &absinfo);
@@ -1904,6 +2032,7 @@ void map_input_event(struct input_event *ev, struct input_absinfo *absinfo, int 
 			int clear = (ev->code == KEY_F12 || ev->code == KEY_MENU || ev->code == KEY_HOMEPAGE) && !is_menu();
 			if (ev->value == 1 && mapping_dev < 0 && !clear && !map_skip)
 			{
+				refresh_initial_axis_rest(dev, ev->code);
 				claim_mapping_device(dev);
 				mapping_type = (ev->code >= 256 || input[dev].force_joy) ? 1 : 0;
 				mapping_key_mapped = 0;
@@ -1920,6 +2049,7 @@ void map_input_event(struct input_event *ev, struct input_absinfo *absinfo, int 
 					}
 					else if (mapping_hold_key && ev->code == mapping_hold_key && mapping_hold_action)
 					{
+						if (is_menu()) map_menu_analog_trigger(dev, ev->code, absinfo);
 					}
 					else if (is_menu())
 					{
